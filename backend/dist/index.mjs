@@ -1,3 +1,27 @@
+function bundleLimits(item, fallbackMin = 1, fallbackMax = 1000000) {
+  const positive = v => Number.isSafeInteger(Number(v)) && Number(v) > 0;
+  const min = positive(item?.min_quantity_override) ? Number(item.min_quantity_override) : Math.max(1, Number(fallbackMin) || 1);
+  const max = positive(item?.max_quantity_override) ? Number(item.max_quantity_override) : Math.max(min, Number(fallbackMax) || 1000000);
+  if (max < min) throw new Error('Maximum must be greater than or equal to minimum');
+  return { min, max };
+}
+function normalizeBundleRuns(runs, total, minimum, maximum = 1000000, key = 'quantity_to_send') {
+  if (!Number.isSafeInteger(total) || total < minimum || total > maximum) throw new Error(`Quantity must be between ${minimum} and ${maximum}`);
+  if (!runs.length) return [];
+  if (runs.some(r => !Number.isSafeInteger(Number(r[key])) || Number(r[key]) <= 0)) throw new Error('Invalid schedule quantity');
+  if (runs.reduce((s,r) => s + Number(r[key]), 0) !== total) throw new Error('Schedule quantity must equal order quantity');
+  const result = []; let quantity = 0; let template = runs[0];
+  for (const run of runs) {
+    if (!quantity) template = run;
+    quantity += Number(run[key]);
+    if (quantity >= minimum) { result.push({...template, [key]: quantity, base_quantity: quantity, baseQuantity: quantity}); quantity = 0; }
+  }
+  if (quantity) {
+    if (!result.length) throw new Error('Order quantity is below minimum');
+    const last = result[result.length-1]; last[key] += quantity; last.base_quantity = last[key]; last.baseQuantity = last[key];
+  }
+  return result.map((r,i) => ({...r, run_number: i+1, runNumber: i+1}));
+}
 import {dhanWebhook,getDhanReport} from "./dhan-admin-bot.mjs";
 import { createRequire as __bannerCrReq } from 'node:module';
 import __bannerPath from 'node:path';
@@ -46454,7 +46478,7 @@ router2.post("/signin", async (req, res) => {
   }
 });
 router2.post("/signup", async (req, res) => {
-  const { email, password, full_name } = req.body ?? {};
+  const { email, password, full_name, referral_code } = req.body ?? {};
   if (!email || !password) {
     return res.status(400).json({ error: "email and password required" });
   }
@@ -46497,6 +46521,14 @@ router2.post("/signup", async (req, res) => {
       SELECT id, email FROM new_user
     `, [email.toLowerCase().trim(), encryptedPassword, full_name ?? null, apiKey]);
     const user = newUser.rows[0];
+    try {
+      await pool2.query(`SELECT public.ensure_referral_code('dhansmm', $1)`, [user.id]);
+      if (referral_code) {
+        await pool2.query(`SELECT public.attach_referral_code('dhansmm', $1, $2)`, [user.id, String(referral_code)]);
+      }
+    } catch (rewardErr) {
+      console.error("referral signup attachment skipped", rewardErr.message);
+    }
     const token = signJwt({ sub: user.id, email: user.email, role: "user" });
     return res.status(201).json({
       access_token: token,
@@ -46723,9 +46755,21 @@ router3.get("/:table", async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+// Shared protection for both legacy data and query APIs.
+async function rewardMutationDenied(table, user) {
+  if (user?.role === "admin") {
+    const roles=await getPool().query("SELECT 1 FROM public.user_roles WHERE user_id=$1 AND role='admin' LIMIT 1",[user.sub]);
+    if (roles.rows.length) return false;
+  }
+  return ["wallets","transactions","deposits","zapupi_deposits","oxapay_deposits","user_roles",
+    "reward_settings","referral_codes","referral_attributions","deposit_reward_cycles"].includes(table);
+}
 router3.post("/:table", async (req, res) => {
   const table = req.params.table.replace(/[^a-zA-Z0-9_]/g, "");
   if (!ALLOWED_TABLES.has(table)) return res.status(404).json({ error: "Unknown table" });
+  if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+  if (await rewardMutationDenied(table,req.user) || (ADMIN_TABLES.has(table) && req.user.role !== "admin"))
+    return res.status(403).json({ error: "Forbidden" });
   if (ADMIN_TABLES.has(table) && req.user?.role !== "admin") return res.status(403).json({ error: "Forbidden" });
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
   const rows = Array.isArray(req.body) ? req.body : [req.body];
@@ -46766,6 +46810,9 @@ router3.patch("/:table", async (req, res) => {
   const table = req.params.table.replace(/[^a-zA-Z0-9_]/g, "");
   if (!ALLOWED_TABLES.has(table)) return res.status(404).json({ error: "Unknown table" });
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+  if (await rewardMutationDenied(table,req.user) || (ADMIN_TABLES.has(table) && req.user.role !== "admin"))
+    return res.status(403).json({ error: "Forbidden" });
+  if (!req.user) return res.status(401).json({ error: "Unauthorized" });
   const pool2 = getPool();
   const updates = req.body;
   const cols = Object.keys(updates).filter((c) => /^[a-zA-Z0-9_]+$/.test(c) && c !== "id");
@@ -46794,6 +46841,9 @@ router3.patch("/:table", async (req, res) => {
 router3.delete("/:table", async (req, res) => {
   const table = req.params.table.replace(/[^a-zA-Z0-9_]/g, "");
   if (!ALLOWED_TABLES.has(table)) return res.status(404).json({ error: "Unknown table" });
+  if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+  if (await rewardMutationDenied(table,req.user) || (ADMIN_TABLES.has(table) && req.user.role !== "admin"))
+    return res.status(403).json({ error: "Forbidden" });
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
   const pool2 = getPool();
   const filters = parseFilters(req.query, 1);
@@ -47099,6 +47149,10 @@ router4.post("/", async (req, res) => {
     return res.status(403).json({ data: null, error: { message: "Forbidden" } });
   if (!PUBLIC_READ.has(table) && !userId && operation === "select")
     return res.status(401).json({ data: null, error: { message: "Unauthorized" } });
+  if (operation !== "select") {
+    if (!req.user) return res.status(401).json({ data:null,error:{message:"Unauthorized"} });
+    if (await rewardMutationDenied(table,req.user)) return res.status(403).json({ data:null,error:{message:"Forbidden"} });
+  }
   const pool2 = getPool();
   const lim = Math.min(parseInt(String(limitN)) || 1e3, 5e3);
   const off = parseInt(String(offsetN)) || 0;
@@ -47342,6 +47396,42 @@ router5.post("/admin-wallet-action", requireAuth, async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+router5.post("/reward-settings", requireAuth, async (req, res) => {
+  try {
+    const result = await getPool().query(`SELECT * FROM public.reward_settings WHERE site='dhansmm' LIMIT 1`);
+    return res.json(result.rows[0] ?? null);
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+router5.post("/referral-overview", requireAuth, async (req, res) => {
+  try {
+    const result = await getPool().query(`SELECT public.get_referral_overview_for_site('dhansmm',$1) AS data`, [req.user.sub]);
+    return res.json(result.rows[0]?.data ?? null);
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+router5.post("/admin-rewards", requireAuth, async (req, res) => {
+  const pool2 = getPool();
+  const roleCheck = await pool2.query("SELECT 1 FROM public.user_roles WHERE user_id=$1 AND role='admin' LIMIT 1",[req.user.sub]);
+  if (!roleCheck.rows.length) return res.status(403).json({ error: "Forbidden" });
+  try {
+    if (req.body?.action === "save") {
+      const b = req.body ?? {};
+      const values = [b.tier1_threshold_inr,b.tier1_percent,b.tier2_threshold_inr,b.tier2_percent,b.referral_percent].map(Number);
+      if (!values.every(Number.isFinite) || values[0]<=0 || values[2]<=values[0] || [values[1],values[3],values[4]].some(v=>v<0||v>100)) {
+        return res.status(400).json({ error: "Invalid reward thresholds or percentages" });
+      }
+      const saved = await pool2.query(`UPDATE public.reward_settings SET bonus_enabled=$1,referral_enabled=$2,
+        tier1_threshold_inr=$3,tier1_percent=$4,tier2_threshold_inr=$5,tier2_percent=$6,referral_percent=$7,
+        updated_by=$8,updated_at=now() WHERE site='dhansmm' RETURNING *`,
+        [!!b.bonus_enabled,!!b.referral_enabled,...values,req.user.sub]);
+      return res.json({ settings: saved.rows[0] });
+    }
+    const [settings,history] = await Promise.all([
+      pool2.query(`SELECT * FROM public.reward_settings WHERE site='dhansmm' LIMIT 1`),
+      pool2.query(`SELECT * FROM public.deposit_reward_cycles WHERE site='dhansmm' ORDER BY created_at DESC LIMIT 100`)
+    ]);
+    return res.json({ settings: settings.rows[0] ?? null, history: history.rows });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
 router5.post("/zapupi-create-order", requireAuth, async (req, res) => {
   const { amount_inr, origin, return_url } = req.body ?? {};
   const userId = req.user.sub;
@@ -47392,8 +47482,8 @@ router5.post("/zapupi-create-order", requireAuth, async (req, res) => {
       return res.status(502).json({ error: msg });
     }
     await pool2.query(
-      `INSERT INTO public.zapupi_deposits (user_id, order_id, amount_inr, payment_url, gateway_response, status)
-       VALUES ($1,$2,$3,$4,$5,'pending') ON CONFLICT (order_id) DO NOTHING`,
+      `INSERT INTO public.zapupi_deposits (user_id, order_id, amount_inr, payment_url, gateway_response, status, site)
+       VALUES ($1,$2,$3,$4,$5,'pending','dhansmm') ON CONFLICT (order_id) DO NOTHING`,
       [userId, orderId, Number(amount_inr), paymentUrl, JSON.stringify(zapData)]
     );
     return res.json({ payment_url: paymentUrl, order_id: orderId });
@@ -47433,52 +47523,17 @@ router5.post("/zapupi-sync-deposit", requireAuth, async (req, res) => {
     const statusStr = String(d?.status ?? verifyData?.status ?? "").toLowerCase();
     const isPaid = statusStr === "success" || statusStr === "completed" || statusStr === "paid";
     if (!isPaid) return res.json({ credited: false, data: verifyData });
-    const amountInr = verifyData?.data?.amount || existing.rows[0]?.amount_inr || 0;
-    const amountUsd = Number(amountInr) / 90;
-    const txnId = verifyData?.data?.txn_id || "";
-    const utr = verifyData?.data?.utr || "";
-    const client = await pool2.connect();
-    try {
-      await client.query("BEGIN");
-      const locked = await client.query(
-        `SELECT credited FROM public.zapupi_deposits WHERE order_id = $1 FOR UPDATE`,
-        [order_id]
-      );
-      if (locked.rows.length && locked.rows[0].credited) {
-        await client.query("COMMIT");
-        return res.json({ credited: true, already: true });
-      }
-      const wallet = await client.query(
-        `SELECT balance, total_deposited FROM public.wallets WHERE user_id = $1 FOR UPDATE`,
-        [userId]
-      );
-      if (!wallet.rows.length) throw new Error("Wallet not found");
-      const newBalance = parseFloat(wallet.rows[0].balance) + amountUsd;
-      const newDeposited = parseFloat(wallet.rows[0].total_deposited) + amountUsd;
-      await client.query(
-        `UPDATE public.wallets SET balance = $1, total_deposited = $2, updated_at = now() WHERE user_id = $3`,
-        [newBalance, newDeposited, userId]
-      );
-      await client.query(
-        `INSERT INTO public.transactions (user_id, type, amount, balance_after, status, description, payment_method)
-         VALUES ($1,'deposit',$2,$3,'completed',$4,'zapupi')`,
-        [userId, amountUsd, newBalance, `Wallet top-up via ZapUPI (\u20B9${amountInr})`]
-      );
-      await client.query(
-        `UPDATE public.zapupi_deposits
-         SET credited=true, status='completed', txn_id=$1, utr=$2,
-             gateway_response = gateway_response || $3::jsonb, updated_at=now()
-         WHERE order_id=$4`,
-        [txnId, utr, JSON.stringify({ verify: verifyData }), order_id]
-      );
-      await client.query("COMMIT");
-      return res.json({ credited: true, new_balance: newBalance });
-    } catch (e) {
-      await client.query("ROLLBACK");
-      throw e;
-    } finally {
-      client.release();
+    if (!existing.rows.length) return res.json({ credited: false, error: "Deposit not found" });
+    const expectedInr = Number(existing.rows[0].amount_inr);
+    const paidRaw = d?.paid_amount ?? d?.amount ?? d?.amount_paid ?? verifyData?.paid_amount ?? verifyData?.amount;
+    const paidInr = Number(String(paidRaw).replace(/[^0-9.]/g, ""));
+    if (!Number.isFinite(paidInr) || Math.abs(paidInr - expectedInr) > 0.01) {
+      await pool2.query(`UPDATE public.zapupi_deposits SET status='mismatch',gateway_response=$2::jsonb,updated_at=now() WHERE order_id=$1`,
+        [order_id, JSON.stringify({ verify: verifyData, expected_inr: expectedInr, paid_inr: paidInr })]);
+      return res.json({ credited: false, error: "Paid amount does not match the original order" });
     }
+    const result = await creditWalletGateway("zapupi", order_id, d?.txn_id || null, d?.utr || null, { verify: verifyData });
+    return res.json(result);
   } catch (err) {
     console.error("zapupi-sync-deposit error:", err.message);
     return res.json({ credited: false, error: err.message });
@@ -47543,8 +47598,8 @@ router5.post("/oxapay-create-invoice", requireAuth, async (req, res) => {
     }
     await pool2.query(
       `INSERT INTO public.oxapay_deposits
-         (user_id, order_id, track_id, amount_inr, amount_usd, payment_url, status, raw_payload)
-       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)`,
+         (user_id, order_id, track_id, amount_inr, amount_usd, payment_url, status, raw_payload, site)
+       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'dhansmm')`,
       [userId, orderId, trackId, Number(amount_inr), Number(amountUsd), paymentUrl, JSON.stringify({ data: oxaData.data })]
     );
     return res.json({ payment_url: paymentUrl, order_id: orderId, track_id: trackId });
@@ -47821,6 +47876,15 @@ router5.post("/process-engagement-order", requireAuth, async (req, res) => {
   const client = await pool2.connect();
   try {
     await client.query("BEGIN");
+    const bundleRows = await client.query('SELECT * FROM public.bundle_items WHERE bundle_id=$1', [bundle_id]);
+    for (const eng of engagements) {
+      const svc = await client.query('SELECT min_quantity,max_quantity FROM public.services WHERE id=$1 AND is_active=true',[eng.service_id]);
+      if(!svc.rows.length) throw new Error('Service unavailable');
+      const item = bundleRows.rows.find(i => i.engagement_type===eng.type);
+      const limits = bundleLimits(item,svc.rows[0].min_quantity,svc.rows[0].max_quantity);
+      if(!Number.isSafeInteger(eng.quantity)||eng.quantity<limits.min||eng.quantity>limits.max) throw new Error(`${eng.type} quantity must be between ${limits.min} and ${limits.max}`);
+      if(eng.scheduled_runs?.length) eng.scheduled_runs=normalizeBundleRuns(eng.scheduled_runs,eng.quantity,limits.min,limits.max);
+    }
     const walletRow = await client.query(
       `SELECT balance, total_spent FROM public.wallets WHERE user_id = $1 FOR UPDATE`,
       [userId]
@@ -48497,7 +48561,8 @@ async function pollOrganicRunStatus(opts = {}) {
       const remains = order?.remains != null ? parseInt(String(order.remains), 10) : null;
       const charge = order?.charge != null ? parseFloat(String(order.charge)) : null;
       const startCount = order?.start_count != null ? parseInt(String(order.start_count), 10) : null;
-      const isCompleted = providerStatus.includes("complet") || providerStatus === "done";
+      const isPartial = providerStatus === "partial";
+      const isCompleted = providerStatus.includes("complet") || providerStatus === "done" || isPartial;
       const isFailed = providerStatus.includes("cancel") || providerStatus.includes("fail") || providerStatus.includes("error") || providerStatus === "refunded";
       checked++;
       await pool2.query(
@@ -48513,8 +48578,8 @@ async function pollOrganicRunStatus(opts = {}) {
       );
       if (isCompleted) {
         await pool2.query(
-          `UPDATE public.organic_run_schedule SET status = 'completed', completed_at = now() WHERE id = $1`,
-          [row.run_id]
+          `UPDATE public.organic_run_schedule SET status = 'completed', completed_at = now(), error_message = CASE WHEN $2 THEN 'Provider partial (remains ' || COALESCE($3::text,'?') || ')' ELSE error_message END WHERE id = $1`,
+          [row.run_id, isPartial, remains]
         );
         completed++;
         const itemCheck = await pool2.query(`
@@ -48573,7 +48638,8 @@ async function executeOrganicRuns(opts = {}) {
       eo.link,
       eo.status         AS order_status,
       s.provider_service_id,
-      s.min_quantity    AS svc_min_qty,
+      COALESCE(bi.min_quantity_override, s.min_quantity) AS svc_min_qty,
+      COALESCE(bi.max_quantity_override, s.max_quantity) AS bundle_max_qty,
       s.provider_id     AS svc_provider_id,
       p.api_url         AS provider_api_url
     FROM public.organic_run_schedule ors
@@ -48581,9 +48647,11 @@ async function executeOrganicRuns(opts = {}) {
     JOIN public.engagement_orders eo        ON eo.id = eoi.engagement_order_id
     JOIN public.services s                  ON s.id  = eoi.service_id
     JOIN public.providers p                 ON p.id  = s.provider_id
+    LEFT JOIN public.bundle_items bi ON bi.bundle_id=eo.bundle_id AND bi.engagement_type=eoi.engagement_type
     WHERE ors.status        = 'pending'
       AND ors.provider_order_id IS NULL
       AND COALESCE(ors.error_message, '') NOT LIKE '[Dispatch uncertain]%'
+      AND COALESCE(ors.error_message, '') NOT LIKE '[Waiting]%'
       AND ors.scheduled_at <= now()
       AND eo.status NOT IN ('paused','cancelled','refunded')
       AND eoi.status NOT IN ('paused','cancelled','completed')
@@ -48658,7 +48726,10 @@ async function executeOrganicRuns(opts = {}) {
       results.push({ run_id: row.run_id, run_number: row.run_number, success: false, error: "No active provider account" });
       continue;
     }
-    const qty = Math.max(row.quantity_to_send, row.svc_min_qty || 0);
+    const qty = Number(row.quantity_to_send);
+    if(qty < Number(row.svc_min_qty||1) || qty > Number(row.bundle_max_qty||1000000)) {
+      await pool2.query("UPDATE public.organic_run_schedule SET status='pending',started_at=NULL,error_message=$1 WHERE id=$2",['[Waiting] Bundle limits changed; schedule needs review',row.run_id]); skipped++; continue;
+    }
     let providerOrderId = null;
     let successAcct = null;
     const busyErrors = [];
@@ -48728,6 +48799,11 @@ async function executeOrganicRuns(opts = {}) {
         }
         busyErrors.push(`${acct.provider_id}: unexpected response`);
       } catch (e) {
+        const connectCode = e?.cause?.code;
+        if (["UND_ERR_CONNECT_TIMEOUT","ECONNREFUSED","ENOTFOUND","EAI_AGAIN","EHOSTUNREACH","ENETUNREACH"].includes(connectCode)) {
+          busyErrors.push(`${acct.provider_id}: unreachable (${connectCode})`);
+          continue;
+        }
         networkError = `[Dispatch uncertain] ${acct.provider_id}: ${e?.message || e}`;
         break;
       }
@@ -48799,86 +48875,60 @@ var rpc_default = router6;
 var import_express7 = __toESM(require_express2(), 1);
 init_db2();
 var router7 = (0, import_express7.Router)();
-async function creditWallet(userId, amountUsd, description, paymentMethod) {
-  const pool2 = getPool();
-  const client = await pool2.connect();
-  try {
-    await client.query("BEGIN");
-    const w = await client.query(
-      `SELECT balance, total_deposited FROM public.wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
-    );
-    if (!w.rows.length) throw new Error("Wallet not found");
-    const newBal = parseFloat(w.rows[0].balance) + amountUsd;
-    const newDep = parseFloat(w.rows[0].total_deposited) + amountUsd;
-    await client.query(
-      `UPDATE public.wallets SET balance=$1, total_deposited=$2, updated_at=now() WHERE user_id=$3`,
-      [newBal, newDep, userId]
-    );
-    await client.query(
-      `INSERT INTO public.transactions
-         (user_id, type, amount, balance_after, status, description, payment_method)
-       VALUES ($1,'deposit',$2,$3,'completed',$4,$5)`,
-      [userId, amountUsd, newBal, description, paymentMethod]
-    );
-    await client.query("COMMIT");
-    return newBal;
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
-  }
+async function verifyDhanZapOrder(orderId) {
+  const apiKey = process.env.ZAPUPI_API_KEY;
+  if (!apiKey) throw new Error("ZapUPI not configured");
+  const response = await fetch("https://pay.zapupi.com/api/order-status", {
+    method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" },
+    body: JSON.stringify({ zap_key: apiKey, order_id: orderId }), signal: AbortSignal.timeout(15000)
+  });
+  const raw = await response.json().catch(() => ({}));
+  const d = raw?.data ?? raw;
+  const status = String(d?.status ?? raw?.status ?? "").toLowerCase();
+  return { success: ["success","completed","paid"].includes(status), data: d, raw };
+}
+async function creditWalletGateway(gateway, orderId, txnId, utr, payload) {
+  const result = await getPool().query(
+    `SELECT public.credit_wallet_gateway('dhansmm',$1,$2,$3,$4,$5::jsonb) AS data`,
+    [gateway, orderId, txnId, utr, JSON.stringify(payload ?? null)]
+  );
+  return result.rows[0]?.data ?? { credited: false, error: "Credit returned no result" };
 }
 router7.post("/zapupi", async (req, res) => {
   const payload = req.body ?? {};
   console.log("ZapUPI webhook received:", JSON.stringify(payload));
   res.json({ success: true });
-  const { order_id, status, amount, txn_id, utr } = payload;
+  const { order_id, status } = payload;
   if (!order_id || String(status).toLowerCase() !== "success") return;
   const pool2 = getPool();
   try {
-    const dep = await pool2.query(
-      `SELECT * FROM public.zapupi_deposits WHERE order_id = $1 LIMIT 1`,
-      [order_id]
-    );
+    const dep = await pool2.query(`SELECT * FROM public.zapupi_deposits WHERE order_id=$1 LIMIT 1`, [order_id]);
     if (!dep.rows.length || dep.rows[0].credited) return;
-    const userId = dep.rows[0].user_id;
-    const amountInr = Number(amount || dep.rows[0].amount_inr);
-    const amountUsd = amountInr / 90;
-    const newBal = await creditWallet(userId, amountUsd, `Wallet top-up via ZapUPI (\u20B9${amountInr})`, "zapupi");
-    await pool2.query(
-      `UPDATE public.zapupi_deposits
-       SET credited=true, status='completed', txn_id=$1, utr=$2,
-           gateway_response = gateway_response || $3::jsonb, updated_at=now()
-       WHERE order_id=$4`,
-      [txn_id || "", utr || "", JSON.stringify({ webhook: payload }), order_id]
-    );
-    console.log(`ZapUPI webhook: credited \u20B9${amountInr} to user ${userId}`);
-    const userRow = await pool2.query(
-      `SELECT u.email, p.full_name FROM public.users u
-       LEFT JOIN public.profiles p ON p.user_id = u.id
-       WHERE u.id = $1 LIMIT 1`,
-      [userId]
-    ).catch(() => ({ rows: [] }));
-    const userEmail = userRow.rows[0]?.email ?? userId;
+    const expectedInr = Number(dep.rows[0].amount_inr);
+    const verify = await verifyDhanZapOrder(order_id);
+    if (!verify.success) return;
+    const d = verify.data;
+    const paidRaw = d?.paid_amount ?? d?.amount ?? d?.amount_paid;
+    const paidInr = Number(String(paidRaw).replace(/[^0-9.]/g, ""));
+    if (!Number.isFinite(paidInr) || Math.abs(paidInr - expectedInr) > 0.01) {
+      await pool2.query(`UPDATE public.zapupi_deposits SET status='mismatch',gateway_response=$2::jsonb,updated_at=now() WHERE order_id=$1`,
+        [order_id, JSON.stringify({ webhook: payload, verify: verify.raw, expected_inr: expectedInr, paid_inr: paidInr })]);
+      return;
+    }
+    const result = await creditWalletGateway("zapupi", order_id, d?.txn_id || null, d?.utr || null, { webhook: payload, verify: verify.raw });
+    if (!result.credited) return;
+    const newBalInr = (Number(result.new_balance) * 90).toFixed(2);
+    const userRow = await pool2.query(`SELECT u.email,p.full_name FROM public.users u LEFT JOIN public.profiles p ON p.user_id=u.id WHERE u.id=$1 LIMIT 1`, [dep.rows[0].user_id]).catch(() => ({ rows: [] }));
+    const userEmail = userRow.rows[0]?.email ?? dep.rows[0].user_id;
     const userName = userRow.rows[0]?.full_name ?? "";
-    const newBalInr = (newBal * 90).toFixed(2);
-    sendTelegram(
-      `\u{1F4B0} <b>Deposit Success</b>
+    sendTelegram(`\u{1F4B0} <b>Deposit Success</b>
 
 \u{1F464} <b>User:</b> ${userEmail}${userName ? ` (${userName})` : ""}
-\u{1F511} <b>User ID:</b> <code>${userId}</code>
-\u{1F4B5} <b>Amount:</b> \u20B9${amountInr.toFixed(2)}
+\u{1F4B5} <b>Amount:</b> \u20B9${expectedInr.toFixed(2)}
 \u{1F3E6} <b>New Balance:</b> \u20B9${newBalInr}
 \u{1F4CA} <b>Method:</b> ZAPUPI
-\u{1F194} <b>Order:</b> <code>${order_id}</code>
-\u{1F516} <b>UTR:</b> <code>${utr || "N/A"}</code>`
-    ).catch(() => {
-    });
-  } catch (err) {
-    console.error("ZapUPI webhook credit error:", err.message);
-  }
+\u{1F194} <b>Order:</b> <code>${order_id}</code>`).catch(() => {});
+  } catch (err) { console.error("ZapUPI webhook credit error:", err.message); }
 });
 router7.post("/oxapay", async (req, res) => {
   const payload = req.body ?? {};
@@ -48887,48 +48937,35 @@ router7.post("/oxapay", async (req, res) => {
   const trackId = String(payload.trackId || payload.track_id || "");
   const status = String(payload.status || "").toLowerCase();
   if (!trackId || status !== "paid") return;
+  const merchantKey = process.env.OXAPAY_MERCHANT_KEY;
+  const received = String(req.headers.hmac || "");
+  const rawBody = req.rawBody?.length ? req.rawBody : Buffer.from(JSON.stringify(payload));
+  const expected = merchantKey ? createHmac("sha512", merchantKey).update(rawBody).digest("hex") : "";
+  if (!merchantKey || !received || received.length !== expected.length || !timingSafeEqual(Buffer.from(received.toLowerCase()), Buffer.from(expected))) return;
   const pool2 = getPool();
   try {
-    const dep = await pool2.query(
-      `SELECT * FROM public.oxapay_deposits WHERE track_id = $1 LIMIT 1`,
-      [trackId]
-    );
+    const dep = await pool2.query(`SELECT * FROM public.oxapay_deposits WHERE track_id=$1 LIMIT 1`, [trackId]);
     if (!dep.rows.length || dep.rows[0].credited) return;
-    const userId = dep.rows[0].user_id;
-    const amountInr = Number(dep.rows[0].amount_inr);
-    const amountUsd = Number(dep.rows[0].amount_usd || amountInr / 90);
-    const newBal = await creditWallet(userId, amountUsd, `Wallet top-up via OxaPay (\u20B9${amountInr})`, "oxapay");
-    await pool2.query(
-      `UPDATE public.oxapay_deposits
-       SET credited=true, status='completed',
-           raw_payload = raw_payload || $1::jsonb, updated_at=now()
-       WHERE track_id=$2`,
-      [JSON.stringify({ webhook: payload }), trackId]
-    );
-    console.log(`OxaPay webhook: credited \u20B9${amountInr} to user ${userId}`);
-    const userRow = await pool2.query(
-      `SELECT u.email, p.full_name FROM public.users u
-       LEFT JOIN public.profiles p ON p.user_id = u.id
-       WHERE u.id = $1 LIMIT 1`,
-      [userId]
-    ).catch(() => ({ rows: [] }));
-    const userEmail = userRow.rows[0]?.email ?? userId;
+    const row = dep.rows[0];
+    const amountInr = Number(row.amount_inr);
+    const expectedUsd = Number(row.amount_usd);
+    const receivedRaw = payload.pay_amount ?? payload.received_amount ?? payload.amount;
+    if (receivedRaw != null && Number.isFinite(Number(receivedRaw)) && Math.abs(Number(receivedRaw)-expectedUsd) > Math.max(0.01,expectedUsd*0.01)) return;
+    await pool2.query(`UPDATE public.oxapay_deposits SET status='paid',raw_payload=$2::jsonb,updated_at=now() WHERE order_id=$1`, [row.order_id, JSON.stringify({ webhook: payload })]);
+    const result = await creditWalletGateway("oxapay", row.order_id, null, null, { webhook: payload });
+    if (!result.credited) return;
+    const newBalInr = (Number(result.new_balance) * 90).toFixed(2);
+    const userRow = await pool2.query(`SELECT u.email,p.full_name FROM public.users u LEFT JOIN public.profiles p ON p.user_id=u.id WHERE u.id=$1 LIMIT 1`, [row.user_id]).catch(() => ({ rows: [] }));
+    const userEmail = userRow.rows[0]?.email ?? row.user_id;
     const userName = userRow.rows[0]?.full_name ?? "";
-    const newBalInr = (newBal * 90).toFixed(2);
-    sendTelegram(
-      `\u{1F4B0} <b>Deposit Success</b>
+    sendTelegram(`\u{1F4B0} <b>Deposit Success</b>
 
 \u{1F464} <b>User:</b> ${userEmail}${userName ? ` (${userName})` : ""}
-\u{1F511} <b>User ID:</b> <code>${userId}</code>
 \u{1F4B5} <b>Amount:</b> \u20B9${amountInr.toFixed(2)}
 \u{1F3E6} <b>New Balance:</b> \u20B9${newBalInr}
 \u{1F4CA} <b>Method:</b> OXAPAY
-\u{1F516} <b>Track ID:</b> <code>${trackId}</code>`
-    ).catch(() => {
-    });
-  } catch (err) {
-    console.error("OxaPay webhook credit error:", err.message);
-  }
+\u{1F516} <b>Track ID:</b> <code>${trackId}</code>`).catch(() => {});
+  } catch (err) { console.error("OxaPay webhook credit error:", err.message); }
 });
 router7.post("/telegram", async (req,res)=>dhanWebhook(req,res,getPool()));
 
@@ -49058,7 +49095,7 @@ app.use(
   })
 );
 app.use((0, import_cors.default)());
-app.use(import_express9.default.json());
+app.use(import_express9.default.json({ verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); } }));
 app.use(import_express9.default.urlencoded({ extended: true }));
 app.use("/api", routes_default);
 var app_default = app;
@@ -49088,7 +49125,7 @@ app_default.listen(port, (err) => {
     if (organicWorkerRunning) return;
     organicWorkerRunning = true;
     try {
-      const result = await executeOrganicRuns({ limit: 100 });
+      const result = await executeOrganicRuns({ limit: 300 });
       if (result.processed > 0 || result.failed > 0) {
         logger.info({ ...result }, "organic-run-worker completed");
       }

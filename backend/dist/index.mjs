@@ -46598,6 +46598,33 @@ router2.post("/update-password", authMiddleware, async (req, res) => {
     res.status(500).json({ error: "Internal server error" });
   }
 });
+router2.post("/admin-change-password", authMiddleware, async (req, res) => {
+  if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+  const { target_user_id, new_password } = req.body ?? {};
+  if (!target_user_id || !new_password) {
+    return res.status(400).json({ error: "target_user_id and new_password required" });
+  }
+  if (new_password.length < 6) {
+    return res.status(400).json({ error: "Password must be at least 6 characters" });
+  }
+  const pool2 = getPool();
+  try {
+    const isSelf = target_user_id === req.user.sub;
+    if (!isSelf) {
+      const roleRow = await pool2.query(`SELECT COALESCE(role::text, 'user') AS role FROM public.user_roles WHERE user_id = $1 ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'moderator' THEN 1 ELSE 2 END LIMIT 1`, [req.user.sub]);
+      const isSuperAdmin = req.user.sub === "9d790017-8cea-470f-a2c3-46c07b157f94";
+      if (roleRow.rows[0]?.role !== "admin" || !isSuperAdmin) return res.status(403).json({ error: "Only the super-admin can change another user's password" });
+    }
+    const target = await pool2.query(`SELECT id, email FROM public.users WHERE id = $1`, [target_user_id]);
+    if (!target.rows.length) return res.status(404).json({ error: "User not found" });
+    const hashRow = await pool2.query(`SELECT crypt($1, gen_salt('bf', 10)) AS hash`, [new_password]);
+    await pool2.query(`UPDATE public.users SET encrypted_password = $1 WHERE id = $2`, [hashRow.rows[0].hash, target_user_id]);
+    res.json({ success: true });
+  } catch (err) {
+    console.error("admin-change-password error", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
 router2.post("/reset-password", async (req, res) => {
   const { email } = req.body ?? {};
   if (!email) return res.status(400).json({ error: "email required" });
@@ -47021,7 +47048,8 @@ function buildWhere(filters, vals, isAdmin, userId, table) {
       }
     }
   }
-  if (!isAdmin && USER_SCOPED.has(table) && userId) conds.push(`"user_id" = $${vals.push(userId)}`);
+  if (table === "engagement_order_items" && !isAdmin && userId) conds.push(`"engagement_order_id" IN (SELECT id FROM public.engagement_orders WHERE user_id = $${vals.push(userId)})`);
+  else if (!isAdmin && USER_SCOPED.has(table) && userId) conds.push(`"user_id" = $${vals.push(userId)}`);
   if (table === "chat_messages" && !isAdmin && userId)
     conds.push(`"conversation_id" IN (SELECT id FROM public.chat_conversations WHERE user_id = $${vals.push(userId)})`);
   return conds.length ? "WHERE " + conds.join(" AND ") : "";
@@ -47183,7 +47211,7 @@ router4.post("/", async (req, res) => {
       const inserted = [];
       const retCols = returning === "*" ? "*" : returning.split(",").map((c) => `"${sc(c.trim())}"`).join(", ");
       for (const row of rows) {
-        if (USER_SCOPED.has(table) && !isAdmin && userId && !row.user_id) row.user_id = userId;
+        if (USER_SCOPED.has(table) && table !== "engagement_order_items" && !isAdmin && userId && !row.user_id) row.user_id = userId;
         const cols = Object.keys(row).filter((c) => /^\w+$/.test(c));
         if (!cols.length) continue;
         const rv = cols.map((c) => row[c]);
@@ -47224,7 +47252,7 @@ router4.post("/", async (req, res) => {
       const upserted = [];
       const retCols = returning === "*" ? "*" : returning.split(",").map((c) => `"${sc(c.trim())}"`).join(", ");
       for (const row of rows) {
-        if (USER_SCOPED.has(table) && !isAdmin && userId && !row.user_id) row.user_id = userId;
+        if (USER_SCOPED.has(table) && table !== "engagement_order_items" && !isAdmin && userId && !row.user_id) row.user_id = userId;
         const cols = Object.keys(row).filter((c) => /^\w+$/.test(c));
         if (!cols.length) continue;
         const rv = cols.map((c) => row[c]);

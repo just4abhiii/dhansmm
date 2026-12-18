@@ -46639,7 +46639,6 @@ var router3 = (0, import_express3.Router)();
 router3.use(authMiddleware);
 var PUBLIC_READ_TABLES = /* @__PURE__ */ new Set([
   "services",
-  "providers",
   "engagement_bundles",
   "bundle_items",
   "platform_settings",
@@ -46649,6 +46648,9 @@ var PUBLIC_READ_TABLES = /* @__PURE__ */ new Set([
 var ADMIN_TABLES = /* @__PURE__ */ new Set([
   "admin_audit_log",
   "internal_cron_tokens",
+  "provider_accounts",
+  "service_provider_mapping",
+  "providers",
   "rotation_alert_state",
   "oxapay_webhook_events",
   "zapupi_webhook_events",
@@ -46901,7 +46903,6 @@ var router4 = (0, import_express4.Router)();
 router4.use(authMiddleware);
 var PUBLIC_READ = /* @__PURE__ */ new Set([
   "services",
-  "providers",
   "engagement_bundles",
   "bundle_items",
   "platform_settings",
@@ -46911,6 +46912,9 @@ var PUBLIC_READ = /* @__PURE__ */ new Set([
 var ADMIN_ONLY = /* @__PURE__ */ new Set([
   "admin_audit_log",
   "internal_cron_tokens",
+  "provider_accounts",
+  "service_provider_mapping",
+  "providers",
   "oxapay_webhook_events",
   "zapupi_webhook_events",
   "razorpay_webhook_events",
@@ -49142,7 +49146,7 @@ var port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
-app_default.listen(port, (err) => {
+app_default.listen(port, "127.0.0.1", (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
     process.exit(1);
